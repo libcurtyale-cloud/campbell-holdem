@@ -1,0 +1,13 @@
+{
+  "name": "campbell-holdem",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Jackbox-style Texas Hold'em Poker for Cloudflare Workers + Durable Objects",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
