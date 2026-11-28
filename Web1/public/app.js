@@ -1,9 +1,41 @@
+import { PokerScene3D } from './scene3d.js';
+
 const appEl = document.getElementById('app');
 
 const SUIT_SYMBOLS = { s: '♠', h: '♥', d: '♦', c: '♣' };
 const RANK_LABELS = {
   2: '2', 3: '3', 4: '4', 5: '5', 6: '6', 7: '7', 8: '8',
   9: '9', 10: '10', 11: 'J', 12: 'Q', 13: 'K', 14: 'A',
+};
+
+const PRESETS = {
+  casual: {
+    startingChips: 1000,
+    smallBlind: 10,
+    bigBlind: 20,
+    blindsMode: 'fixed',
+    escalateEveryHands: 5,
+    turnMode: 'untimed',
+    turnSeconds: 30,
+  },
+  standard: {
+    startingChips: 1500,
+    smallBlind: 10,
+    bigBlind: 20,
+    blindsMode: 'fixed',
+    escalateEveryHands: 5,
+    turnMode: 'timed',
+    turnSeconds: 30,
+  },
+  turbo: {
+    startingChips: 500,
+    smallBlind: 25,
+    bigBlind: 50,
+    blindsMode: 'escalating',
+    escalateEveryHands: 3,
+    turnMode: 'timed',
+    turnSeconds: 20,
+  },
 };
 
 function getClientId() {
@@ -19,12 +51,13 @@ const clientId = getClientId();
 let savedName = localStorage.getItem('holdem_name') || '';
 let ws = null;
 let roomState = null;
-let currentRole = 'player'; // 'player' | 'tv'
 let currentCode = '';
 let activeModal = null; // null | 'donate' | 'host'
 let toastMsg = '';
 let toastTimer = null;
 let raiseAmount = 0;
+let scene3d = null;
+let lastPlayShellMounted = false;
 
 function showToast(msg) {
   toastMsg = msg;
@@ -53,9 +86,8 @@ function send(msg) {
   }
 }
 
-function connectToRoom(code, role, name = '') {
+function connectToRoom(code, name = '') {
   currentCode = code.toUpperCase();
-  currentRole = role;
   if (ws) {
     ws.close();
     ws = null;
@@ -64,13 +96,12 @@ function connectToRoom(code, role, name = '') {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const params = new URLSearchParams({
     clientId,
-    role,
     name,
   });
   ws = new WebSocket(`${proto}//${location.host}/api/rooms/${currentCode}/ws?${params}`);
 
   ws.addEventListener('open', () => {
-    if (role === 'player' && name) {
+    if (name) {
       send({ type: 'join_lobby', name });
     }
   });
@@ -91,11 +122,10 @@ function connectToRoom(code, role, name = '') {
   });
 
   ws.addEventListener('close', () => {
-    // Auto-reconnect if still in a room
     if (currentCode) {
       setTimeout(() => {
         if (currentCode && (!ws || ws.readyState === WebSocket.CLOSED)) {
-          connectToRoom(currentCode, currentRole, savedName);
+          connectToRoom(currentCode, savedName);
         }
       }, 2000);
     }
@@ -113,8 +143,8 @@ async function createRoom(name) {
     body: JSON.stringify({ hostClientId: clientId }),
   });
   const data = await res.json();
-  updateUrl(data.roomCode, false);
-  connectToRoom(data.roomCode, 'player', savedName);
+  updateUrl(data.roomCode);
+  connectToRoom(data.roomCode, savedName);
 }
 
 async function joinRoom(code, name) {
@@ -127,25 +157,14 @@ async function joinRoom(code, name) {
 
   savedName = name.trim();
   localStorage.setItem('holdem_name', savedName);
-  updateUrl(cleanCode, false);
-  connectToRoom(cleanCode, 'player', savedName);
+  updateUrl(cleanCode);
+  connectToRoom(cleanCode, savedName);
 }
 
-async function openTvView(code) {
-  const cleanCode = code.trim().toUpperCase();
-  if (cleanCode.length !== 4) return showToast('Enter a 4-letter room code.');
-  const check = await fetch(`/api/rooms/${cleanCode}/exists`).then((r) => r.json());
-  if (!check.exists) return showToast(`Room ${cleanCode} not found.`);
-
-  updateUrl(cleanCode, true);
-  connectToRoom(cleanCode, 'tv');
-}
-
-function updateUrl(code, isTv) {
+function updateUrl(code) {
   const url = new URL(location.href);
   url.searchParams.set('room', code);
-  if (isTv) url.searchParams.set('tv', '1');
-  else url.searchParams.delete('tv');
+  url.searchParams.delete('tv');
   history.replaceState({}, '', url);
 }
 
@@ -168,58 +187,60 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function disposeScene() {
+  if (scene3d) {
+    scene3d.dispose();
+    scene3d = null;
+  }
+  lastPlayShellMounted = false;
+}
+
 function renderHome() {
+  disposeScene();
+  const hasInviteCode = currentCode.length === 4;
+
   appEl.innerHTML = `
     <div class="home-wrap">
       <div class="hero">
         <h1>♠ Campbell Hold'em ♥</h1>
-        <p>Jackbox-style Texas Hold'em Poker — play on any device, no TV required.</p>
+        <p>3D Tabletop Texas Hold'em with physical chips &amp; crisp 2D cards.</p>
       </div>
+
+      <div class="name-bar">
+        <label for="player-name">1. Your Display Name</label>
+        <input id="player-name" type="text" maxlength="20" placeholder="Enter your name (e.g. Alex)" value="${escapeHtml(savedName)}" />
+      </div>
+
       <div class="home-grid">
-        <div class="card-box">
-          <h2>Create a Room</h2>
-          <p>Start a new table (2–10 seats) and get a 4-letter room code.</p>
-          <label for="create-name">Your Name</label>
-          <input id="create-name" type="text" maxlength="20" placeholder="e.g. Alex" value="${escapeHtml(savedName)}" />
-          <button id="btn-create" class="btn-primary">Create Room</button>
+        <div class="card-box ${hasInviteCode ? '' : 'highlight'}">
+          <h2>2A. Host a Table</h2>
+          <p>Start a new 2–10 seat table, pick a preset or custom blinds, and invite friends or AI players.</p>
+          <div style="margin-top:auto;">
+            <button id="btn-create" class="btn-primary">Create New Table</button>
+          </div>
         </div>
 
-        <div class="card-box">
-          <h2>Join a Room</h2>
-          <p>Enter a friend's 4-letter room code to sit at the table.</p>
+        <div class="card-box ${hasInviteCode ? 'highlight' : ''}">
+          <h2>2B. Join a Table</h2>
+          <p>Got a 4-letter room code from a friend? Enter it below to take a seat.</p>
           <label for="join-code">Room Code</label>
           <input id="join-code" class="code-input" type="text" maxlength="4" placeholder="ABCD" value="${escapeHtml(currentCode)}" />
-          <label for="join-name">Your Name</label>
-          <input id="join-name" type="text" maxlength="20" placeholder="e.g. Jordan" value="${escapeHtml(savedName)}" />
-          <button id="btn-join" class="btn-primary">Join Room</button>
-        </div>
-
-        <div class="card-box">
-          <h2>Open TV / Host Display</h2>
-          <p>Optional non-playing landscape window for any existing room code.</p>
-          <label for="tv-code">Room Code</label>
-          <input id="tv-code" class="code-input" type="text" maxlength="4" placeholder="ABCD" value="${escapeHtml(currentCode)}" />
-          <button id="btn-tv" class="btn-secondary" style="width:100%">Open TV View</button>
+          <button id="btn-join" class="btn-primary">Join Table</button>
         </div>
       </div>
     </div>
   `;
 
+  const nameInput = document.getElementById('player-name');
   document.getElementById('btn-create').onclick = () => {
-    createRoom(document.getElementById('create-name').value);
+    createRoom(nameInput.value);
   };
   document.getElementById('btn-join').onclick = () => {
-    joinRoom(
-      document.getElementById('join-code').value,
-      document.getElementById('join-name').value
-    );
-  };
-  document.getElementById('btn-tv').onclick = () => {
-    openTvView(document.getElementById('tv-code').value);
+    joinRoom(document.getElementById('join-code').value, nameInput.value);
   };
 }
 
-function renderTopBar(s) {
+function renderTopBar(s, inGame = false) {
   const blindsText = `${s.game.smallBlind || s.settings.smallBlind}/${s.game.bigBlind || s.settings.bigBlind} (${s.settings.blindsMode === 'escalating' ? 'Escalating' : 'Fixed'})`;
   const timerText = s.settings.turnMode === 'timed' ? `⏱ ${s.settings.turnSeconds}s` : 'Untimed';
   const me = s.players.find((p) => p.isSelf);
@@ -231,10 +252,9 @@ function renderTopBar(s) {
         ${s.status === 'playing' ? `<span class="info-pill">Hand #${s.game.handNumber}</span>` : ''}
         <span class="info-pill">Blinds: ${blindsText}</span>
         <span class="info-pill">${timerText}</span>
-        ${s.role === 'tv' ? `<span class="info-pill" style="color:var(--gold)">TV Display (Non-Playing)</span>` : ''}
       </div>
       <div class="topbar-right">
-        ${s.role === 'player' ? `<button id="btn-open-tv" class="btn-secondary btn-sm">Open TV View</button>` : ''}
+        ${inGame ? `<button id="btn-reset-cam" class="btn-secondary btn-sm">Reset Camera</button>` : ''}
         ${me && me.chips > 0 ? `<button id="btn-donate" class="btn-secondary btn-sm">Donate Chips</button>` : ''}
         ${s.isHost ? `<button id="btn-host-panel" class="btn-secondary btn-sm">Host Controls</button>` : ''}
       </div>
@@ -242,12 +262,10 @@ function renderTopBar(s) {
   `;
 }
 
-function bindTopBarEvents(s) {
-  const tvBtn = document.getElementById('btn-open-tv');
-  if (tvBtn) {
-    tvBtn.onclick = () => {
-      window.open(`/?room=${s.code}&tv=1`, '_blank', 'noopener');
-    };
+function bindTopBarEvents() {
+  const camBtn = document.getElementById('btn-reset-cam');
+  if (camBtn && scene3d) {
+    camBtn.onclick = () => scene3d.resetCamera();
   }
   const donateBtn = document.getElementById('btn-donate');
   if (donateBtn) {
@@ -268,79 +286,136 @@ function bindTopBarEvents(s) {
 function renderSettingsForm(s) {
   const disabled = s.isHost ? '' : 'disabled';
   const inGame = s.status === 'playing' ? 'disabled' : '';
+  const escDisabled = !s.isHost || s.settings.blindsMode !== 'escalating' ? 'disabled' : '';
+  const secDisabled = !s.isHost || s.settings.turnMode !== 'timed' ? 'disabled' : '';
+
   return `
+    ${
+      s.isHost && s.status === 'lobby'
+        ? `<div class="preset-row">
+            <button type="button" class="preset-btn" data-preset="casual">
+              <strong>Casual</strong>
+              <span>1,000 · 10/20 · Untimed</span>
+            </button>
+            <button type="button" class="preset-btn" data-preset="standard">
+              <strong>Standard</strong>
+              <span>1,500 · 10/20 · 30s</span>
+            </button>
+            <button type="button" class="preset-btn" data-preset="turbo">
+              <strong>Turbo</strong>
+              <span>500 · 25/50 · 20s</span>
+            </button>
+          </div>`
+        : ''
+    }
     <div class="settings-grid">
       <div>
         <label>Starting Chips</label>
-        <input id="set-chips" type="number" min="50" max="1000000" value="${s.settings.startingChips}" ${disabled} ${inGame} />
+        <input id="set-chips" class="auto-setting" type="number" min="50" max="1000000" value="${s.settings.startingChips}" ${disabled} ${inGame} />
       </div>
       <div>
         <label>Max Seats (2–10)</label>
-        <input id="set-max" type="number" min="2" max="10" value="${s.settings.maxPlayers}" ${disabled} />
+        <input id="set-max" class="auto-setting" type="number" min="2" max="10" value="${s.settings.maxPlayers}" ${disabled} />
       </div>
       <div>
         <label>Small Blind</label>
-        <input id="set-sb" type="number" min="1" value="${s.settings.smallBlind}" ${disabled} />
+        <input id="set-sb" class="auto-setting" type="number" min="1" value="${s.settings.smallBlind}" ${disabled} />
       </div>
       <div>
         <label>Big Blind</label>
-        <input id="set-bb" type="number" min="2" value="${s.settings.bigBlind}" ${disabled} />
+        <input id="set-bb" class="auto-setting" type="number" min="2" value="${s.settings.bigBlind}" ${disabled} />
       </div>
       <div>
         <label>Blinds Mode</label>
-        <select id="set-blinds-mode" ${disabled}>
+        <select id="set-blinds-mode" class="auto-setting" ${disabled}>
           <option value="fixed" ${s.settings.blindsMode === 'fixed' ? 'selected' : ''}>Fixed Blinds</option>
           <option value="escalating" ${s.settings.blindsMode === 'escalating' ? 'selected' : ''}>Escalating Blinds</option>
         </select>
       </div>
       <div>
         <label>Escalate Every (Hands)</label>
-        <input id="set-escalate" type="number" min="1" max="50" value="${s.settings.escalateEveryHands}" ${disabled} />
+        <input id="set-escalate" class="auto-setting" type="number" min="1" max="50" value="${s.settings.escalateEveryHands}" ${escDisabled} />
       </div>
       <div>
         <label>Turn Timer</label>
-        <select id="set-turn-mode" ${disabled}>
+        <select id="set-turn-mode" class="auto-setting" ${disabled}>
           <option value="untimed" ${s.settings.turnMode === 'untimed' ? 'selected' : ''}>Untimed</option>
           <option value="timed" ${s.settings.turnMode === 'timed' ? 'selected' : ''}>Timed</option>
         </select>
       </div>
       <div>
         <label>Turn Seconds</label>
-        <input id="set-turn-sec" type="number" min="10" max="180" value="${s.settings.turnSeconds}" ${disabled} />
+        <input id="set-turn-sec" class="auto-setting" type="number" min="10" max="180" value="${s.settings.turnSeconds}" ${secDisabled} />
       </div>
     </div>
-    ${s.isHost ? `<button id="btn-save-settings" class="btn-secondary" style="width:100%;margin-top:6px;">Apply Settings</button>` : ''}
   `;
 }
 
-function bindSettingsEvents() {
-  const saveBtn = document.getElementById('btn-save-settings');
-  if (!saveBtn) return;
-  saveBtn.onclick = () => {
-    send({
-      type: 'update_settings',
-      settings: {
-        startingChips: Number(document.getElementById('set-chips').value),
-        maxPlayers: Number(document.getElementById('set-max').value),
-        smallBlind: Number(document.getElementById('set-sb').value),
-        bigBlind: Number(document.getElementById('set-bb').value),
-        blindsMode: document.getElementById('set-blinds-mode').value,
-        escalateEveryHands: Number(document.getElementById('set-escalate').value),
-        turnMode: document.getElementById('set-turn-mode').value,
-        turnSeconds: Number(document.getElementById('set-turn-sec').value),
-      },
-    });
-    showToast('Settings updated.');
-  };
+function sendCurrentSettings() {
+  const chipsEl = document.getElementById('set-chips');
+  if (!chipsEl) return;
+  send({
+    type: 'update_settings',
+    settings: {
+      startingChips: Number(chipsEl.value),
+      maxPlayers: Number(document.getElementById('set-max').value),
+      smallBlind: Number(document.getElementById('set-sb').value),
+      bigBlind: Number(document.getElementById('set-bb').value),
+      blindsMode: document.getElementById('set-blinds-mode').value,
+      escalateEveryHands: Number(document.getElementById('set-escalate').value),
+      turnMode: document.getElementById('set-turn-mode').value,
+      turnSeconds: Number(document.getElementById('set-turn-sec').value),
+    },
+  });
+}
+
+function bindSettingsEvents(s) {
+  if (!s.isHost) return;
+  document.querySelectorAll('.auto-setting').forEach((el) => {
+    el.onchange = () => {
+      sendCurrentSettings();
+      showToast('Settings saved.');
+    };
+  });
+  document.querySelectorAll('.preset-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const preset = PRESETS[btn.dataset.preset];
+      if (!preset) return;
+      send({
+        type: 'update_settings',
+        settings: {
+          ...preset,
+          maxPlayers: s.settings.maxPlayers,
+        },
+      });
+      showToast(`Applied ${btn.dataset.preset} preset.`);
+    };
+  });
 }
 
 function renderLobby(s) {
+  disposeScene();
+  const needMore = s.players.length < 2;
+
   appEl.innerHTML = `
-    ${renderTopBar(s)}
+    ${renderTopBar(s, false)}
     <div class="lobby-wrap">
       <div class="card-box">
-        <h2>Players (${s.players.length}/${s.settings.maxPlayers})</h2>
-        <p>Share code <strong style="color:var(--gold)">${s.code}</strong> or <button id="btn-copy-link" class="btn-secondary btn-sm">Copy Invite Link</button></p>
+        <h2>Table &amp; Players (${s.players.length}/${s.settings.maxPlayers})</h2>
+        <div class="invite-box">
+          <div>
+            <div style="font-size:0.74rem;color:var(--text-muted);font-weight:700;">INVITE CODE</div>
+            <div class="invite-code">${s.code}</div>
+          </div>
+          <button id="btn-copy-link" class="btn-secondary btn-sm">Copy Invite Link</button>
+        </div>
+
+        ${
+          needMore
+            ? `<div class="lobby-hint">Add at least 1 more player (invite a friend or click <strong>+ Add AI Player</strong>) to deal.</div>`
+            : ''
+        }
+
         <div class="player-list">
           ${s.players
             .map(
@@ -360,26 +435,29 @@ function renderLobby(s) {
             )
             .join('')}
         </div>
+
         ${
           s.isHost
-            ? `<div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button id="btn-add-ai" class="btn-secondary" ${s.players.length >= s.settings.maxPlayers ? 'disabled' : ''}>+ Add AI Seat</button>
-                <button id="btn-start-game" class="btn-primary" style="flex:1;" ${s.players.length < 2 ? 'disabled' : ''}>Start Texas Hold'em</button>
+            ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:auto;">
+                <button id="btn-add-ai" class="btn-secondary" ${s.players.length >= s.settings.maxPlayers ? 'disabled' : ''}>+ Add AI Player</button>
+                <button id="btn-start-game" class="btn-primary" style="flex:1;" ${needMore ? 'disabled' : ''}>Deal First Hand</button>
               </div>`
-            : `<p style="color:var(--text-muted);margin:0;">Waiting for host to start the game…</p>`
+            : `<p style="color:var(--text-muted);margin:auto 0 0;">Waiting for host to deal the first hand…</p>`
         }
       </div>
 
       <div class="card-box">
-        <h2>Table Rules & Settings</h2>
-        <p>${s.isHost ? 'Customize rules before dealing.' : 'Host controls table settings.'}</p>
+        <h2>Game Setup</h2>
+        <p>${s.isHost ? 'Pick a quick preset or customize below — changes save automatically.' : 'Host controls the table rules.'}</p>
         ${renderSettingsForm(s)}
       </div>
     </div>
+    ${renderModals(s)}
   `;
 
-  bindTopBarEvents(s);
-  bindSettingsEvents();
+  bindTopBarEvents();
+  bindSettingsEvents(s);
+  bindModalEvents(s);
 
   document.getElementById('btn-copy-link').onclick = () => {
     const link = `${location.origin}/?room=${s.code}`;
@@ -398,7 +476,7 @@ function renderLobby(s) {
   if (startBtn) startBtn.onclick = () => send({ type: 'start_game' });
 }
 
-function renderSeat(p, s) {
+function renderSeatBadge(p, s) {
   const classes = [
     'seat-card',
     p.isTurn ? 'active-turn' : '',
@@ -422,9 +500,9 @@ function renderSeat(p, s) {
   }
 
   return `
-    <div class="${classes}">
+    <div class="${classes}" data-seat-id="${p.id}" style="left:50%;top:50%;">
       <div class="seat-header">
-        <span>${escapeHtml(p.name)}${p.isAi ? ' 🤖' : ''}</span>
+        <span class="seat-name">${escapeHtml(p.name)}${p.isAi ? ' 🤖' : ''}</span>
         <span class="seat-chips">${p.chips}</span>
       </div>
       <div class="seat-meta">
@@ -440,11 +518,11 @@ function renderSeat(p, s) {
   `;
 }
 
-function renderFeltTable(s) {
+function renderBoardOverlay(s) {
   const g = s.game;
   const communityHtml = g.communityCards.length
     ? g.communityCards.map((c) => renderCardHtml(c)).join('')
-    : `<span style="color:rgba(255,255,255,0.45);font-size:0.9rem;">Waiting for flop…</span>`;
+    : `<span style="color:rgba(255,255,255,0.5);font-size:0.85rem;">Waiting for flop…</span>`;
 
   const winnerHtml =
     g.phase === 'showdown' && g.winners.length
@@ -454,17 +532,23 @@ function renderFeltTable(s) {
       : '';
 
   return `
-    <div class="felt-table-outer">
-      <div class="felt-table-inner">
-        <div class="seats-grid">
-          ${s.players.map((p) => renderSeat(p, s)).join('')}
-        </div>
-        <div class="board-center">
-          <div class="pot-display">POT: ${g.pot}</div>
-          <div class="community-cards">${communityHtml}</div>
-          ${winnerHtml}
-        </div>
-      </div>
+    <div class="board-overlay">
+      <div class="pot-display">POT: ${g.pot}</div>
+      <div class="community-cards">${communityHtml}</div>
+      ${winnerHtml}
+    </div>
+  `;
+}
+
+function renderChipLegend() {
+  return `
+    <div class="chip-legend">
+      <div style="font-weight:700;color:var(--gold);margin-bottom:2px;">Physical Chips</div>
+      <div class="chip-dot-row"><span class="chip-dot" style="background:#f3f3f3;"></span> 1</div>
+      <div class="chip-dot-row"><span class="chip-dot" style="background:#c93232;"></span> 5</div>
+      <div class="chip-dot-row"><span class="chip-dot" style="background:#2b63c9;"></span> 25</div>
+      <div class="chip-dot-row"><span class="chip-dot" style="background:#269956;"></span> 100</div>
+      <div class="chip-dot-row"><span class="chip-dot" style="background:#222226;"></span> 500</div>
     </div>
   `;
 }
@@ -478,7 +562,7 @@ function renderJoinVoteBanner(s) {
   return `
     <div class="vote-banner">
       <div>
-        <strong>${escapeHtml(jr.name)}</strong> wants to join the table next hand (everyone must approve).
+        <strong>${escapeHtml(jr.name)}</strong> wants to join next hand.
       </div>
       ${
         me && myVote === undefined
@@ -486,7 +570,7 @@ function renderJoinVoteBanner(s) {
               <button id="btn-vote-yes" class="btn-success btn-sm">Approve</button>
               <button id="btn-vote-no" class="btn-danger btn-sm">Decline</button>
             </div>`
-          : `<span style="color:var(--gold);font-size:0.85rem;">Waiting for all players to vote…</span>`
+          : `<span style="color:var(--gold);font-size:0.82rem;">Waiting for votes…</span>`
       }
     </div>
   `;
@@ -497,16 +581,15 @@ function renderPlayerConsole(s) {
   const g = s.game;
 
   if (!me) {
-    // Spectator who joined mid-game
     return `
       <div class="player-console">
         <div>
-          <strong>Spectator Mode</strong> — Game is in progress.
+          <strong>Spectating</strong> — Hand in progress.
         </div>
         <div class="actions-area">
           ${
             s.joinRequest && s.joinRequest.clientId === s.myClientId
-              ? `<span style="color:var(--gold);">Waiting for seated players to approve your request…</span>`
+              ? `<span style="color:var(--gold);">Waiting for players to approve…</span>`
               : `<button id="btn-req-join" class="btn-primary" style="width:auto;" ${s.players.length >= s.settings.maxPlayers ? 'disabled' : ''}>Request to Join Table</button>`
           }
         </div>
@@ -517,7 +600,7 @@ function renderPlayerConsole(s) {
   const handHtml =
     me.holeCards && me.holeCards.length === 2
       ? me.holeCards.map((c) => renderCardHtml(c)).join('')
-      : `<span style="color:var(--text-muted);font-size:0.9rem;">${me.waitingForNextHand ? 'Waiting for next hand…' : 'No cards'}</span>`;
+      : `<span style="color:var(--text-muted);font-size:0.88rem;">${me.waitingForNextHand ? 'Waiting for next hand…' : 'No cards'}</span>`;
 
   let actionsHtml = '';
   if (me.isTurn && g.phase !== 'showdown' && g.phase !== 'idle') {
@@ -551,7 +634,7 @@ function renderPlayerConsole(s) {
     actionsHtml = `<button id="btn-next-hand" class="btn-primary" style="width:auto;">Deal Hand</button>`;
   } else {
     const turnPlayer = s.players.find((p) => p.isTurn);
-    actionsHtml = `<span style="color:var(--text-muted);">${turnPlayer ? `Waiting on ${escapeHtml(turnPlayer.name)}…` : 'Between hands…'}</span>`;
+    actionsHtml = `<span style="color:var(--text-muted);font-size:0.9rem;">${turnPlayer ? `Waiting on ${escapeHtml(turnPlayer.name)}…` : 'Between hands…'}</span>`;
   }
 
   return `
@@ -560,7 +643,7 @@ function renderPlayerConsole(s) {
         ${handHtml}
         <div>
           <div style="font-weight:700;">${escapeHtml(me.name)}</div>
-          <div style="color:var(--gold);font-weight:700;">Stack: ${me.chips}</div>
+          <div style="color:var(--gold);font-weight:800;">Stack: ${me.chips}</div>
         </div>
       </div>
       <div class="actions-area">${actionsHtml}</div>
@@ -577,7 +660,7 @@ function renderModals(s) {
       <div class="modal-backdrop" id="modal-bg">
         <div class="modal-card">
           <h2 style="margin-top:0;color:var(--gold);">Donate Virtual Chips</h2>
-          <p style="color:var(--text-muted);font-size:0.9rem;">Send chips to any player (whether they are in or out of chips). Your available stack: <strong>${me ? me.chips : 0}</strong></p>
+          <p style="color:var(--text-muted);font-size:0.9rem;">Send chips to any player at the table. Your stack: <strong>${me ? me.chips : 0}</strong></p>
           <label>Recipient</label>
           <select id="donate-to">
             ${others.map((p) => `<option value="${p.id}">${escapeHtml(p.name)} (${p.chips} chips${p.chips === 0 ? ' - OUT' : ''})</option>`).join('')}
@@ -597,10 +680,10 @@ function renderModals(s) {
     return `
       <div class="modal-backdrop" id="modal-bg">
         <div class="modal-card" style="max-width:520px;">
-          <h2 style="margin-top:0;color:var(--gold);">Host Room Controls</h2>
+          <h2 style="margin-top:0;color:var(--gold);">Host Controls</h2>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
-            <button id="host-add-ai" class="btn-secondary btn-sm" ${s.players.length >= s.settings.maxPlayers ? 'disabled' : ''}>+ Add AI Seat</button>
-            <button id="host-reset" class="btn-danger btn-sm">Reset Game to Lobby</button>
+            <button id="host-add-ai" class="btn-secondary btn-sm" ${s.players.length >= s.settings.maxPlayers ? 'disabled' : ''}>+ Add AI Player</button>
+            <button id="host-reset" class="btn-danger btn-sm">Reset to Lobby</button>
           </div>
           <div class="player-list">
             ${s.players
@@ -613,7 +696,7 @@ function renderModals(s) {
               )
               .join('')}
           </div>
-          <h3 style="color:var(--gold);margin:12px 0 8px;">Settings</h3>
+          <h3 style="color:var(--gold);margin:12px 0 8px;">Table Settings</h3>
           ${renderSettingsForm(s)}
           <div style="display:flex;justify-content:flex-end;margin-top:12px;">
             <button id="modal-close" class="btn-secondary">Close</button>
@@ -655,38 +738,65 @@ function bindModalEvents(s) {
   document.querySelectorAll('.host-kick').forEach((btn) => {
     btn.onclick = () => send({ type: 'remove_player', playerId: btn.dataset.id });
   });
-  bindSettingsEvents();
+  bindSettingsEvents(s);
+}
+
+function updateProjectedSeats(projected) {
+  const stage = document.querySelector('.stage-3d-wrap');
+  if (!stage) return;
+  const w = stage.clientWidth;
+  const h = stage.clientHeight;
+
+  for (const p of projected) {
+    const el = document.querySelector(`.seat-card[data-seat-id="${p.id}"]`);
+    if (!el) continue;
+    if (!p.visible) {
+      el.style.opacity = '0';
+      continue;
+    }
+    el.style.opacity = '';
+    const clampedX = Math.max(84, Math.min(w - 84, p.x));
+    const clampedY = Math.max(122, Math.min(h - 46, p.y));
+    el.style.left = `${clampedX}px`;
+    el.style.top = `${clampedY}px`;
+  }
 }
 
 function renderPlaying(s) {
-  if (s.role === 'tv') {
+  if (!lastPlayShellMounted) {
     appEl.innerHTML = `
-      ${renderTopBar(s)}
-      <div class="tv-stage">
-        <div>${renderFeltTable(s)}</div>
-        <aside class="log-panel">
-          <h3>Table Feed</h3>
-          <div class="log-list">
-            ${s.game.actionLog.map((line) => `<div>${escapeHtml(line)}</div>`).join('')}
-          </div>
-        </aside>
+      <div class="play-shell">
+        <div id="topbar-slot"></div>
+        <div class="stage-3d-wrap">
+          <canvas id="table-canvas"></canvas>
+          <div class="hud-overlay" id="hud-layer"></div>
+        </div>
+        <div id="console-slot"></div>
       </div>
+      <div id="modals-slot"></div>
     `;
-    bindTopBarEvents(s);
-    return;
+    const canvas = document.getElementById('table-canvas');
+    scene3d = new PokerScene3D(canvas, updateProjectedSeats);
+    lastPlayShellMounted = true;
   }
 
-  appEl.innerHTML = `
-    ${renderTopBar(s)}
-    <main class="table-stage">
-      ${renderJoinVoteBanner(s)}
-      ${renderFeltTable(s)}
-      ${renderPlayerConsole(s)}
-    </main>
-    ${renderModals(s)}
+  document.getElementById('topbar-slot').innerHTML = renderTopBar(s, true);
+  document.getElementById('hud-layer').innerHTML = `
+    ${renderChipLegend()}
+    ${renderBoardOverlay(s)}
+    ${renderJoinVoteBanner(s)}
+    <div class="seat-layer">
+      ${s.players.map((p) => renderSeatBadge(p, s)).join('')}
+    </div>
   `;
+  document.getElementById('console-slot').innerHTML = renderPlayerConsole(s);
+  document.getElementById('modals-slot').innerHTML = renderModals(s);
 
-  bindTopBarEvents(s);
+  if (scene3d) {
+    scene3d.updateState(s);
+  }
+
+  bindTopBarEvents();
   bindModalEvents(s);
 
   const yesBtn = document.getElementById('btn-vote-yes');
@@ -730,7 +840,7 @@ function render() {
     renderHome();
     return;
   }
-  if (roomState.status === 'lobby' && roomState.role !== 'tv') {
+  if (roomState.status === 'lobby') {
     renderLobby(roomState);
   } else {
     renderPlaying(roomState);
@@ -748,17 +858,12 @@ setInterval(() => {
   });
 }, 250);
 
-// Handle ?room=CODE&tv=1 on initial load
+// Handle ?room=CODE on initial load
 (function initFromUrl() {
   const params = new URLSearchParams(location.search);
   const code = (params.get('room') || '').trim().toUpperCase();
-  const isTv = params.get('tv') === '1';
   if (code.length === 4) {
     currentCode = code;
-    if (isTv) {
-      openTvView(code);
-      return;
-    }
     if (savedName) {
       joinRoom(code, savedName);
       return;

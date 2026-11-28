@@ -2,7 +2,7 @@
   "name": "campbell-holdem",
   "version": "1.0.0",
   "private": true,
-  "description": "Jackbox-style Texas Hold'em Poker for Cloudflare Workers + Durable Objects",
+  "description": "3D Tabletop Texas Hold'em Poker for Cloudflare Workers + Durable Objects",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"
